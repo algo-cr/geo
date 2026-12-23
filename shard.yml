@@ -5,9 +5,17 @@ authors:
   - Stephen Belanger
 
 description: |
-  Zero-dependency pure-Crystal geospatial engine: OGC Simple Features geometries,
+  Pure-Crystal geospatial engine: OGC Simple Features geometries,
   WKT/EWKT/WKB/EWKB/GeoJSON codecs, Geohash, spatial predicates & constructive
   operations, and an STR bulk-loaded R*-Tree spatial index.
+
+dependencies:
+  rtree:
+    github: algo-cr/rtree
+    branch: main
+  geohash:
+    github: algo-cr/geohash
+    branch: main
 
 crystal: '>= 1.22.0'
 license: MIT

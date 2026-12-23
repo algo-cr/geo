@@ -1,3 +1,5 @@
+require "rtree"
+require "geohash"
 require "./geo/errors"
 require "./geo/geometry"
 require "./geo/wkb"

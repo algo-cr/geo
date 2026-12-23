@@ -1,6 +1,6 @@
 # geo
 
-Zero-dependency pure-Crystal geospatial engine and R\*-Tree spatial index.
+Pure-Crystal geospatial engine and R\*-Tree spatial index.
 
 ## Features
 
@@ -31,7 +31,7 @@ dependencies:
     branch: main
 ```
 
-Zero external shard or native C library dependencies required.
+Pure Crystal with no native C library dependencies (depends on `algo-cr/rtree` and `algo-cr/geohash`).
 
 ## Quick Example
 
