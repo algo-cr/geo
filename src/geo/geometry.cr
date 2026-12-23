@@ -350,6 +350,13 @@ module Geo
       @bbox = @points.empty? ? BBox.empty : compute_bbox(@points)
     end
 
+    protected def initialize(@points : Array(Point), @bbox : BBox, @srid : Int32 = 0)
+    end
+
+    protected def self.new_with_bbox(points : Array(Point), bbox : BBox, srid : Int32 = 0) : LineString
+      new(points, bbox, srid: srid)
+    end
+
     def self.empty(srid : Int32 = 0) : LineString
       new([] of Point, srid: srid)
     end
@@ -617,11 +624,12 @@ module Geo
     end
   end
 
-  private class HoleCache
-    getter bboxes : Array(BBox)
-    getter tables : Array(RingEdgeTable)
+  private class PolygonSpatialCache
+    getter ext_table : RingEdgeTable
+    getter hole_bboxes : Array(BBox)
+    getter hole_tables : Array(RingEdgeTable)
 
-    def initialize(@bboxes : Array(BBox), @tables : Array(RingEdgeTable))
+    def initialize(@ext_table : RingEdgeTable, @hole_bboxes : Array(BBox), @hole_tables : Array(RingEdgeTable))
     end
   end
 
@@ -630,17 +638,17 @@ module Geo
   # concurrent read queries (`contains?`, `covers?`) are thread-safe under
   # `-Dexecution_context`.
   class Polygon < Geometry
-    private EMPTY_HOLES = [] of Array(Point)
+    private EMPTY_HOLES       = [] of Array(Point)
+    private EMPTY_HOLE_BBOXES = [] of BBox
+    private EMPTY_HOLE_TABLES = [] of RingEdgeTable
 
     getter exterior : Array(Point)
     getter bbox : BBox
     protected getter holes_storage : Array(Array(Point))?
-    @ext_edges : Atomic(RingEdgeTable?)
-    @hole_cache : Atomic(HoleCache?)
+    @spatial_cache : Atomic(PolygonSpatialCache?)
 
     def initialize(@exterior : Array(Point), holes : Array(Array(Point))? = nil, @srid : Int32 = 0)
-      @ext_edges = Atomic(RingEdgeTable?).new(nil)
-      @hole_cache = Atomic(HoleCache?).new(nil)
+      @spatial_cache = Atomic(PolygonSpatialCache?).new(nil)
 
       if @exterior.empty?
         if holes && !holes.empty?
@@ -663,6 +671,14 @@ module Geo
       @bbox = compute_bbox(@exterior)
     end
 
+    protected def initialize(@exterior : Array(Point), @holes_storage : Array(Array(Point))?, @bbox : BBox, @srid : Int32 = 0)
+      @spatial_cache = Atomic(PolygonSpatialCache?).new(nil)
+    end
+
+    protected def self.new_with_bbox(exterior : Array(Point), holes : Array(Array(Point))?, bbox : BBox, srid : Int32 = 0) : Polygon
+      new(exterior, holes, bbox, srid: srid)
+    end
+
     def self.empty(srid : Int32 = 0) : Polygon
       new([] of Point, srid: srid)
     end
@@ -681,34 +697,31 @@ module Geo
     end
 
     @[AlwaysInline]
-    protected def ext_edge_table : RingEdgeTable
-      if tbl = @ext_edges.get(:acquire)
-        return tbl
+    protected def spatial_cache : PolygonSpatialCache
+      if cached = @spatial_cache.get(:acquire)
+        return cached
       end
-      built = RingEdgeTable.new(@exterior)
-      prev, swapped = @ext_edges.compare_and_set(nil, built)
-      swapped ? built : prev.not_nil!
+      build_spatial_cache
     end
 
-    protected def hole_bboxes_and_tables : {Array(BBox), Array(RingEdgeTable)}
-      if cached = @hole_cache.get(:acquire)
-        return {cached.bboxes, cached.tables}
-      end
+    @[NoInline]
+    private def build_spatial_cache : PolygonSpatialCache
+      ext_tbl = RingEdgeTable.new(@exterior)
       hs = @holes_storage
-      built = if hs.nil? || hs.empty?
-                HoleCache.new([] of BBox, [] of RingEdgeTable)
-              else
-                bboxes = Array(BBox).new(hs.size)
-                tables = Array(RingEdgeTable).new(hs.size)
-                hs.each do |hole|
-                  bboxes << compute_bbox(hole)
-                  tables << RingEdgeTable.new(hole)
-                end
-                HoleCache.new(bboxes, tables)
-              end
-      prev, swapped = @hole_cache.compare_and_set(nil, built)
-      res = swapped ? built : prev.not_nil!
-      {res.bboxes, res.tables}
+      hb, ht = if hs.nil? || hs.empty?
+                 {EMPTY_HOLE_BBOXES, EMPTY_HOLE_TABLES}
+               else
+                 bboxes = Array(BBox).new(hs.size)
+                 tables = Array(RingEdgeTable).new(hs.size)
+                 hs.each do |hole|
+                   bboxes << compute_bbox(hole)
+                   tables << RingEdgeTable.new(hole)
+                 end
+                 {bboxes, tables}
+               end
+      built = PolygonSpatialCache.new(ext_tbl, hb, ht)
+      prev, swapped = @spatial_cache.compare_and_set(nil, built)
+      swapped ? built : prev.not_nil!
     end
 
     def empty? : Bool
@@ -786,6 +799,13 @@ module Geo
         bb = bb.expand(pt.bbox) unless pt.empty?
       end
       @bbox = bb
+    end
+
+    protected def initialize(@points : Array(Point), @bbox : BBox, @srid : Int32 = 0)
+    end
+
+    protected def self.new_with_bbox(points : Array(Point), bbox : BBox, srid : Int32 = 0) : MultiPoint
+      new(points, bbox, srid: srid)
     end
 
     def self.empty(srid : Int32 = 0) : MultiPoint
@@ -1019,15 +1039,7 @@ module Geo
          (@ptr[@pos + 3] | 0x20_u8) == 'd'.ord.to_u8 &&
          @ptr[@pos + 4] == '='.ord.to_u8
         @pos += 5
-        srid_start = @pos
-        if @pos < @len && (@ptr[@pos] == '+'.ord.to_u8 || @ptr[@pos] == '-'.ord.to_u8)
-          @pos += 1
-        end
-        while @pos < @len && @ptr[@pos] >= '0'.ord.to_u8 && @ptr[@pos] <= '9'.ord.to_u8
-          @pos += 1
-        end
-        srid_str = @src.byte_slice(srid_start, @pos - srid_start)
-        srid = srid_str.to_i32? || raise WKTError.new("Invalid SRID in EWKT: #{srid_str.inspect}")
+        srid = parse_srid
         expect(';')
       end
 
@@ -1038,6 +1050,45 @@ module Geo
         raise WKTError.new("Unexpected trailing characters in WKT at byte #{@pos}: #{@src[@pos..].inspect}")
       end
       geom
+    end
+
+    @[AlwaysInline]
+    private def parse_srid : Int32
+      ptr = @ptr
+      len = @len
+      pos = @pos
+      start = pos
+      neg = false
+      if pos < len
+        b0 = ptr[pos]
+        if b0 == '-'.ord.to_u8
+          neg = true
+          pos += 1
+        elsif b0 == '+'.ord.to_u8
+          pos += 1
+        end
+      end
+      digits_start = pos
+      val = 0_i64
+      overflow = false
+      while pos < len
+        d = ptr[pos] &- '0'.ord.to_u8
+        break if d > 9_u8
+        val = val * 10_i64 + d.to_i64
+        overflow = true if val > 2_147_483_648_i64
+        pos += 1
+      end
+      @pos = pos
+      if pos == digits_start || overflow
+        srid_str = @src.byte_slice(start, pos - start)
+        raise WKTError.new("Invalid SRID in EWKT: #{srid_str.inspect}")
+      end
+      signed = neg ? -val : val
+      if signed < Int32::MIN || signed > Int32::MAX
+        srid_str = @src.byte_slice(start, pos - start)
+        raise WKTError.new("Invalid SRID in EWKT: #{srid_str.inspect}")
+      end
+      signed.to_i32
     end
 
     private def parse_geometry(depth : Int32) : Geometry
@@ -1140,9 +1191,9 @@ module Geo
 
     private def parse_linestring : LineString
       return LineString.empty if consume_empty?
-      pts = parse_point_list
+      pts, bb = parse_point_list_with_bbox
       raise WKTError.new("WKT LineString requires at least 2 points") if pts.size < 2
-      LineString.new(pts)
+      LineString.new_with_bbox(pts, bb)
     end
 
     private def parse_polygon : Polygon
@@ -1152,7 +1203,7 @@ module Geo
 
     private def parse_polygon_body : Polygon
       expect('(')
-      exterior = parse_point_list
+      exterior, ext_bb = parse_point_list_with_bbox
       raise WKTError.new("WKT Polygon exterior ring requires at least 3 points") if exterior.size < 3
       if consume_if(',')
         holes = Array(Array(Point)).new(2)
@@ -1165,10 +1216,10 @@ module Geo
           holes << hole
         end
         expect(')')
-        Polygon.new(exterior, holes)
+        Polygon.new_with_bbox(exterior, holes, ext_bb)
       else
         expect(')')
-        Polygon.new(exterior)
+        Polygon.new_with_bbox(exterior, nil, ext_bb)
       end
     end
 
@@ -1240,13 +1291,76 @@ module Geo
 
     private def parse_point_list : Array(Point)
       expect('(')
-      pts = Array(Point).new(5)
-      pts << parse_coord_pair
+      stack = uninitialized StaticArray(Point, 16)
+      sptr = stack.to_unsafe
+      cnt = 1
+      sptr[0] = parse_coord_pair
+      heap : Array(Point)? = nil
       while consume_if(',')
-        pts << parse_coord_pair
+        pt = parse_coord_pair
+        if h = heap
+          h << pt
+        elsif cnt < 16
+          sptr[cnt] = pt
+          cnt += 1
+        else
+          h = Array(Point).new(32)
+          16.times { |k| h << sptr[k] }
+          h << pt
+          heap = h
+        end
       end
       expect(')')
-      pts
+      if h = heap
+        h
+      else
+        Array(Point).build(cnt) do |buf|
+          buf.copy_from(sptr, cnt)
+          cnt
+        end
+      end
+    end
+
+    private def parse_point_list_with_bbox : {Array(Point), BBox}
+      expect('(')
+      stack = uninitialized StaticArray(Point, 16)
+      sptr = stack.to_unsafe
+      x = read_number
+      y = read_number
+      min_x = x; max_x = x; min_y = y; max_y = y
+      sptr[0] = Point.new(x, y)
+      cnt = 1
+      heap : Array(Point)? = nil
+      while consume_if(',')
+        x = read_number
+        y = read_number
+        min_x = x if x < min_x
+        max_x = x if x > max_x
+        min_y = y if y < min_y
+        max_y = y if y > max_y
+        pt = Point.new(x, y)
+        if h = heap
+          h << pt
+        elsif cnt < 16
+          sptr[cnt] = pt
+          cnt += 1
+        else
+          h = Array(Point).new(32)
+          16.times { |k| h << sptr[k] }
+          h << pt
+          heap = h
+        end
+      end
+      expect(')')
+      pts = if h = heap
+              h
+            else
+              Array(Point).build(cnt) do |buf|
+                buf.copy_from(sptr, cnt)
+                cnt
+              end
+            end
+      {pts, BBox.new(min_x, min_y, max_x, max_y)}
     end
 
     @[AlwaysInline]
@@ -1369,14 +1483,14 @@ module Geo
       if total_digits <= 15 && !exp_overflow
         return neg ? -0.0 : 0.0 if mant == 0_u64
         exp10 = exp_part - frac_digits
-        if exp10 == 0
+        if exp10 < 0 && exp10 >= -22
+          val = mant.to_f64 / POW10_EXACT.unsafe_fetch(-exp10)
+          return neg ? -val : val
+        elsif exp10 == 0
           val = mant.to_f64
           return neg ? -val : val
         elsif exp10 > 0 && exp10 <= 22
           val = mant.to_f64 * POW10_EXACT.unsafe_fetch(exp10)
-          return neg ? -val : val
-        elsif exp10 < 0 && exp10 >= -22
-          val = mant.to_f64 / POW10_EXACT.unsafe_fetch(-exp10)
           return neg ? -val : val
         end
       end
@@ -1451,22 +1565,25 @@ module Geo
     px = pt.x
     py = pt.y
     bb = poly.bbox
-    return false unless px >= bb.min_x - EPS && px <= bb.max_x + EPS &&
-                        py >= bb.min_y - EPS && py <= bb.max_y + EPS
+    return false unless (px >= bb.min_x - EPS) & (px <= bb.max_x + EPS) &
+                          (py >= bb.min_y - EPS) & (py <= bb.max_y + EPS)
 
-    inside_ext, on_ext = poly.ext_edge_table.point_status(px, py)
+    cache = poly.spatial_cache
+    inside_ext, on_ext = cache.ext_table.point_status(px, py)
     return false unless inside_ext || on_ext
     return true if on_ext
 
-    if poly.has_holes?
-      hb, h_tables = poly.hole_bboxes_and_tables
-      h_count = h_tables.size
+    h_tables = cache.hole_tables
+    h_count = h_tables.size
+    if h_count > 0
+      hb = cache.hole_bboxes.to_unsafe
+      ht = h_tables.to_unsafe
       i = 0
       while i < h_count
-        hbb = hb.unsafe_fetch(i)
-        if px >= hbb.min_x - EPS && px <= hbb.max_x + EPS &&
-           py >= hbb.min_y - EPS && py <= hbb.max_y + EPS
-          inside_hole, on_hole = h_tables.unsafe_fetch(i).point_status(px, py)
+        hbb = hb[i]
+        if (px >= hbb.min_x - EPS) & (px <= hbb.max_x + EPS) &
+             (py >= hbb.min_y - EPS) & (py <= hbb.max_y + EPS)
+          inside_hole, on_hole = ht[i].point_status(px, py)
           return false if inside_hole && !on_hole
         end
         i += 1
@@ -1483,21 +1600,24 @@ module Geo
     px = pt.x
     py = pt.y
     bb = poly.bbox
-    return false unless px > bb.min_x && px < bb.max_x &&
-                        py > bb.min_y && py < bb.max_y
+    return false unless (px > bb.min_x) & (px < bb.max_x) &
+                          (py > bb.min_y) & (py < bb.max_y)
 
-    inside_ext, on_ext = poly.ext_edge_table.point_status(px, py)
+    cache = poly.spatial_cache
+    inside_ext, on_ext = cache.ext_table.point_status(px, py)
     return false if on_ext || !inside_ext
 
-    if poly.has_holes?
-      hb, h_tables = poly.hole_bboxes_and_tables
-      h_count = h_tables.size
+    h_tables = cache.hole_tables
+    h_count = h_tables.size
+    if h_count > 0
+      hb = cache.hole_bboxes.to_unsafe
+      ht = h_tables.to_unsafe
       i = 0
       while i < h_count
-        hbb = hb.unsafe_fetch(i)
-        if px >= hbb.min_x - EPS && px <= hbb.max_x + EPS &&
-           py >= hbb.min_y - EPS && py <= hbb.max_y + EPS
-          inside_hole, on_hole = h_tables.unsafe_fetch(i).point_status(px, py)
+        hbb = hb[i]
+        if (px >= hbb.min_x - EPS) & (px <= hbb.max_x + EPS) &
+             (py >= hbb.min_y - EPS) & (py <= hbb.max_y + EPS)
+          inside_hole, on_hole = ht[i].point_status(px, py)
           return false if inside_hole || on_hole
         end
         i += 1

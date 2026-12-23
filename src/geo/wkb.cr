@@ -25,11 +25,16 @@ module Geo
     MAX_NESTING_DEPTH = 64
 
     def self.encode(geom : Geometry, ewkb : Bool = false, little_endian : Bool = true) : Bytes
-      io = IO::Memory.new(64)
-      fmt = little_endian ? IO::ByteFormat::LittleEndian : IO::ByteFormat::BigEndian
-      bo = little_endian ? BYTE_ORDER_NDR : BYTE_ORDER_XDR
-      write_geometry(io, geom, bo, fmt, include_srid: ewkb && geom.srid != 0)
-      io.to_slice
+      include_srid = ewkb && geom.srid != 0
+      total = encoded_size(geom, include_srid)
+      buf = Bytes.new(total)
+      ptr = buf.to_unsafe
+      if little_endian
+        write_geometry_le(ptr, 0, geom, include_srid)
+      else
+        write_geometry_be(ptr, 0, geom, include_srid)
+      end
+      buf
     end
 
     def self.decode(bytes : Bytes) : Geometry
@@ -37,92 +42,322 @@ module Geo
       reader.read_geometry(inherited_srid: 0, depth: 0)
     end
 
-    private def self.write_geometry(
-      io : IO::Memory,
-      geom : Geometry,
-      bo : UInt8,
-      fmt : IO::ByteFormat,
-      include_srid : Bool,
-    ) : Nil
-      io.write_byte(bo)
-      base_type = case geom
-                  when Point              then TYPE_POINT
-                  when LineString         then TYPE_LINESTRING
-                  when Polygon            then TYPE_POLYGON
-                  when MultiPoint         then TYPE_MULTIPOINT
-                  when MultiLineString    then TYPE_MULTILINESTRING
-                  when MultiPolygon       then TYPE_MULTIPOLYGON
-                  when GeometryCollection then TYPE_GEOMETRYCOLLECTION
-                  else
-                    raise WKBError.new("Unsupported geometry type for WKB: #{geom.class}")
-                  end
-
-      type_word = include_srid ? (base_type | EWKB_SRID_FLAG) : base_type
-      io.write_bytes(type_word, fmt)
-      io.write_bytes(geom.srid, fmt) if include_srid
-
-      case geom
-      when Point
-        if geom.empty?
-          io.write_bytes(Float64::NAN, fmt)
-          io.write_bytes(Float64::NAN, fmt)
-        else
-          io.write_bytes(geom.x, fmt)
-          io.write_bytes(geom.y, fmt)
-        end
-      when LineString
-        pts = geom.points
-        io.write_bytes(pts.size.to_u32, fmt)
-        pts.each do |pt|
-          io.write_bytes(pt.x, fmt)
-          io.write_bytes(pt.y, fmt)
-        end
-      when Polygon
-        if geom.empty?
-          io.write_bytes(0_u32, fmt)
-        else
-          num_rings = (1 + geom.holes.size).to_u32
-          io.write_bytes(num_rings, fmt)
-          write_ring(io, geom.exterior, fmt)
-          geom.holes.each { |h| write_ring(io, h, fmt) }
-        end
-      when MultiPoint
-        pts = geom.points
-        io.write_bytes(pts.size.to_u32, fmt)
-        pts.each { |pt| write_geometry(io, pt, bo, fmt, include_srid: false) }
-      when MultiLineString
-        lines = geom.lines
-        io.write_bytes(lines.size.to_u32, fmt)
-        lines.each { |l| write_geometry(io, l, bo, fmt, include_srid: false) }
-      when MultiPolygon
-        polys = geom.polygons
-        io.write_bytes(polys.size.to_u32, fmt)
-        polys.each { |p| write_geometry(io, p, bo, fmt, include_srid: false) }
-      when GeometryCollection
-        geoms = geom.geometries
-        io.write_bytes(geoms.size.to_u32, fmt)
-        geoms.each { |g| write_geometry(io, g, bo, fmt, include_srid: false) }
+    @[AlwaysInline]
+    private def self.ring_encoded_size(ring : Array(Point)) : Int32
+      n = ring.size
+      if n == 0
+        4
+      else
+        first = ring.to_unsafe[0]
+        last = ring.to_unsafe[n - 1]
+        count = (first.x != last.x || first.y != last.y || first.empty? != last.empty?) ? (n + 1) : n
+        4 + count * 16
       end
     end
 
-    private def self.write_ring(io : IO::Memory, ring : Array(Point), fmt : IO::ByteFormat) : Nil
-      needs_close = !ring.empty? && ring.first != ring.last
-      count = needs_close ? ring.size + 1 : ring.size
-      io.write_bytes(count.to_u32, fmt)
-      ring.each do |pt|
-        io.write_bytes(pt.x, fmt)
-        io.write_bytes(pt.y, fmt)
+    private def self.encoded_size(geom : Geometry, include_srid : Bool) : Int32
+      hdr = include_srid ? 9 : 5
+      case geom
+      when Point
+        hdr + 16
+      when LineString
+        hdr + 4 + geom.points.size * 16
+      when Polygon
+        if geom.empty?
+          hdr + 4
+        else
+          sz = hdr + 4 + ring_encoded_size(geom.exterior)
+          if hs = geom.holes_storage
+            i = 0
+            hn = hs.size
+            hptr = hs.to_unsafe
+            while i < hn
+              sz += ring_encoded_size(hptr[i])
+              i += 1
+            end
+          end
+          sz
+        end
+      when MultiPoint
+        hdr + 4 + geom.points.size * 21
+      when MultiLineString
+        sz = hdr + 4
+        geom.lines.each { |l| sz += encoded_size(l, false) }
+        sz
+      when MultiPolygon
+        sz = hdr + 4
+        geom.polygons.each { |p| sz += encoded_size(p, false) }
+        sz
+      when GeometryCollection
+        sz = hdr + 4
+        geom.geometries.each { |g| sz += encoded_size(g, false) }
+        sz
+      else
+        raise WKBError.new("Unsupported geometry type for WKB: #{geom.class}")
+      end
+    end
+
+    @[AlwaysInline]
+    private def self.put_u32_le(ptr : Pointer(UInt8), pos : Int32, v : UInt32) : Int32
+      {% if flag?(:big_endian) %}
+        sv = Intrinsics.bswap32(v)
+        Intrinsics.memcpy(ptr + pos, pointerof(sv).as(Pointer(UInt8)), 4_u64, false)
+      {% else %}
+        Intrinsics.memcpy(ptr + pos, pointerof(v).as(Pointer(UInt8)), 4_u64, false)
+      {% end %}
+      pos + 4
+    end
+
+    @[AlwaysInline]
+    private def self.put_f64_le(ptr : Pointer(UInt8), pos : Int32, v : Float64) : Int32
+      {% if flag?(:big_endian) %}
+        sv = Intrinsics.bswap64(v.unsafe_as(UInt64))
+        Intrinsics.memcpy(ptr + pos, pointerof(sv).as(Pointer(UInt8)), 8_u64, false)
+      {% else %}
+        Intrinsics.memcpy(ptr + pos, pointerof(v).as(Pointer(UInt8)), 8_u64, false)
+      {% end %}
+      pos + 8
+    end
+
+    @[AlwaysInline]
+    private def self.put_u32_be(ptr : Pointer(UInt8), pos : Int32, v : UInt32) : Int32
+      {% if flag?(:big_endian) %}
+        Intrinsics.memcpy(ptr + pos, pointerof(v).as(Pointer(UInt8)), 4_u64, false)
+      {% else %}
+        sv = Intrinsics.bswap32(v)
+        Intrinsics.memcpy(ptr + pos, pointerof(sv).as(Pointer(UInt8)), 4_u64, false)
+      {% end %}
+      pos + 4
+    end
+
+    @[AlwaysInline]
+    private def self.put_f64_be(ptr : Pointer(UInt8), pos : Int32, v : Float64) : Int32
+      {% if flag?(:big_endian) %}
+        Intrinsics.memcpy(ptr + pos, pointerof(v).as(Pointer(UInt8)), 8_u64, false)
+      {% else %}
+        sv = Intrinsics.bswap64(v.unsafe_as(UInt64))
+        Intrinsics.memcpy(ptr + pos, pointerof(sv).as(Pointer(UInt8)), 8_u64, false)
+      {% end %}
+      pos + 8
+    end
+
+    private def self.write_ring_le(ptr : Pointer(UInt8), pos : Int32, ring : Array(Point)) : Int32
+      n = ring.size
+      if n == 0
+        return put_u32_le(ptr, pos, 0_u32)
+      end
+      rptr = ring.to_unsafe
+      first = rptr[0]
+      last = rptr[n - 1]
+      needs_close = first.x != last.x || first.y != last.y || first.empty? != last.empty?
+      count = needs_close ? n + 1 : n
+      pos = put_u32_le(ptr, pos, count.to_u32)
+      i = 0
+      while i < n
+        pt = rptr[i]
+        pos = put_f64_le(ptr, pos, pt.x)
+        pos = put_f64_le(ptr, pos, pt.y)
+        i += 1
       end
       if needs_close
-        io.write_bytes(ring.first.x, fmt)
-        io.write_bytes(ring.first.y, fmt)
+        pos = put_f64_le(ptr, pos, first.x)
+        pos = put_f64_le(ptr, pos, first.y)
       end
+      pos
+    end
+
+    private def self.write_ring_be(ptr : Pointer(UInt8), pos : Int32, ring : Array(Point)) : Int32
+      n = ring.size
+      if n == 0
+        return put_u32_be(ptr, pos, 0_u32)
+      end
+      rptr = ring.to_unsafe
+      first = rptr[0]
+      last = rptr[n - 1]
+      needs_close = first.x != last.x || first.y != last.y || first.empty? != last.empty?
+      count = needs_close ? n + 1 : n
+      pos = put_u32_be(ptr, pos, count.to_u32)
+      i = 0
+      while i < n
+        pt = rptr[i]
+        pos = put_f64_be(ptr, pos, pt.x)
+        pos = put_f64_be(ptr, pos, pt.y)
+        i += 1
+      end
+      if needs_close
+        pos = put_f64_be(ptr, pos, first.x)
+        pos = put_f64_be(ptr, pos, first.y)
+      end
+      pos
+    end
+
+    private def self.write_geometry_le(ptr : Pointer(UInt8), pos : Int32, geom : Geometry, include_srid : Bool) : Int32
+      ptr[pos] = BYTE_ORDER_NDR
+      pos += 1
+      case geom
+      when Point
+        pos = put_u32_le(ptr, pos, include_srid ? (TYPE_POINT | EWKB_SRID_FLAG) : TYPE_POINT)
+        pos = put_u32_le(ptr, pos, geom.srid.unsafe_as(UInt32)) if include_srid
+        if geom.empty?
+          pos = put_f64_le(ptr, pos, Float64::NAN)
+          pos = put_f64_le(ptr, pos, Float64::NAN)
+        else
+          pos = put_f64_le(ptr, pos, geom.x)
+          pos = put_f64_le(ptr, pos, geom.y)
+        end
+      when LineString
+        pos = put_u32_le(ptr, pos, include_srid ? (TYPE_LINESTRING | EWKB_SRID_FLAG) : TYPE_LINESTRING)
+        pos = put_u32_le(ptr, pos, geom.srid.unsafe_as(UInt32)) if include_srid
+        pts = geom.points
+        n = pts.size
+        pos = put_u32_le(ptr, pos, n.to_u32)
+        pptr = pts.to_unsafe
+        i = 0
+        while i < n
+          pt = pptr[i]
+          pos = put_f64_le(ptr, pos, pt.x)
+          pos = put_f64_le(ptr, pos, pt.y)
+          i += 1
+        end
+      when Polygon
+        pos = put_u32_le(ptr, pos, include_srid ? (TYPE_POLYGON | EWKB_SRID_FLAG) : TYPE_POLYGON)
+        pos = put_u32_le(ptr, pos, geom.srid.unsafe_as(UInt32)) if include_srid
+        if geom.empty?
+          pos = put_u32_le(ptr, pos, 0_u32)
+        else
+          hs = geom.holes_storage
+          hn = hs ? hs.size : 0
+          pos = put_u32_le(ptr, pos, (1 + hn).to_u32)
+          pos = write_ring_le(ptr, pos, geom.exterior)
+          if hs && hn > 0
+            hptr = hs.to_unsafe
+            i = 0
+            while i < hn
+              pos = write_ring_le(ptr, pos, hptr[i])
+              i += 1
+            end
+          end
+        end
+      when MultiPoint
+        pos = put_u32_le(ptr, pos, include_srid ? (TYPE_MULTIPOINT | EWKB_SRID_FLAG) : TYPE_MULTIPOINT)
+        pos = put_u32_le(ptr, pos, geom.srid.unsafe_as(UInt32)) if include_srid
+        pts = geom.points
+        n = pts.size
+        pos = put_u32_le(ptr, pos, n.to_u32)
+        pptr = pts.to_unsafe
+        i = 0
+        while i < n
+          pt = pptr[i]
+          ptr[pos] = BYTE_ORDER_NDR
+          pos += 1
+          pos = put_u32_le(ptr, pos, TYPE_POINT)
+          if pt.empty?
+            pos = put_f64_le(ptr, pos, Float64::NAN)
+            pos = put_f64_le(ptr, pos, Float64::NAN)
+          else
+            pos = put_f64_le(ptr, pos, pt.x)
+            pos = put_f64_le(ptr, pos, pt.y)
+          end
+          i += 1
+        end
+      when MultiLineString
+        pos = put_u32_le(ptr, pos, include_srid ? (TYPE_MULTILINESTRING | EWKB_SRID_FLAG) : TYPE_MULTILINESTRING)
+        pos = put_u32_le(ptr, pos, geom.srid.unsafe_as(UInt32)) if include_srid
+        lines = geom.lines
+        pos = put_u32_le(ptr, pos, lines.size.to_u32)
+        lines.each { |l| pos = write_geometry_le(ptr, pos, l, false) }
+      when MultiPolygon
+        pos = put_u32_le(ptr, pos, include_srid ? (TYPE_MULTIPOLYGON | EWKB_SRID_FLAG) : TYPE_MULTIPOLYGON)
+        pos = put_u32_le(ptr, pos, geom.srid.unsafe_as(UInt32)) if include_srid
+        polys = geom.polygons
+        pos = put_u32_le(ptr, pos, polys.size.to_u32)
+        polys.each { |p| pos = write_geometry_le(ptr, pos, p, false) }
+      when GeometryCollection
+        pos = put_u32_le(ptr, pos, include_srid ? (TYPE_GEOMETRYCOLLECTION | EWKB_SRID_FLAG) : TYPE_GEOMETRYCOLLECTION)
+        pos = put_u32_le(ptr, pos, geom.srid.unsafe_as(UInt32)) if include_srid
+        geoms = geom.geometries
+        pos = put_u32_le(ptr, pos, geoms.size.to_u32)
+        geoms.each { |g| pos = write_geometry_le(ptr, pos, g, false) }
+      else
+        raise WKBError.new("Unsupported geometry type for WKB: #{geom.class}")
+      end
+      pos
+    end
+
+    private def self.write_geometry_be(ptr : Pointer(UInt8), pos : Int32, geom : Geometry, include_srid : Bool) : Int32
+      ptr[pos] = BYTE_ORDER_XDR
+      pos += 1
+      case geom
+      when Point
+        pos = put_u32_be(ptr, pos, include_srid ? (TYPE_POINT | EWKB_SRID_FLAG) : TYPE_POINT)
+        pos = put_u32_be(ptr, pos, geom.srid.unsafe_as(UInt32)) if include_srid
+        if geom.empty?
+          pos = put_f64_be(ptr, pos, Float64::NAN)
+          pos = put_f64_be(ptr, pos, Float64::NAN)
+        else
+          pos = put_f64_be(ptr, pos, geom.x)
+          pos = put_f64_be(ptr, pos, geom.y)
+        end
+      when LineString
+        pos = put_u32_be(ptr, pos, include_srid ? (TYPE_LINESTRING | EWKB_SRID_FLAG) : TYPE_LINESTRING)
+        pos = put_u32_be(ptr, pos, geom.srid.unsafe_as(UInt32)) if include_srid
+        pts = geom.points
+        pos = put_u32_be(ptr, pos, pts.size.to_u32)
+        pts.each do |pt|
+          pos = put_f64_be(ptr, pos, pt.x)
+          pos = put_f64_be(ptr, pos, pt.y)
+        end
+      when Polygon
+        pos = put_u32_be(ptr, pos, include_srid ? (TYPE_POLYGON | EWKB_SRID_FLAG) : TYPE_POLYGON)
+        pos = put_u32_be(ptr, pos, geom.srid.unsafe_as(UInt32)) if include_srid
+        if geom.empty?
+          pos = put_u32_be(ptr, pos, 0_u32)
+        else
+          hs = geom.holes_storage
+          hn = hs ? hs.size : 0
+          pos = put_u32_be(ptr, pos, (1 + hn).to_u32)
+          pos = write_ring_be(ptr, pos, geom.exterior)
+          hs.try(&.each { |h| pos = write_ring_be(ptr, pos, h) })
+        end
+      when MultiPoint
+        pos = put_u32_be(ptr, pos, include_srid ? (TYPE_MULTIPOINT | EWKB_SRID_FLAG) : TYPE_MULTIPOINT)
+        pos = put_u32_be(ptr, pos, geom.srid.unsafe_as(UInt32)) if include_srid
+        pts = geom.points
+        pos = put_u32_be(ptr, pos, pts.size.to_u32)
+        pts.each { |pt| pos = write_geometry_be(ptr, pos, pt, false) }
+      when MultiLineString
+        pos = put_u32_be(ptr, pos, include_srid ? (TYPE_MULTILINESTRING | EWKB_SRID_FLAG) : TYPE_MULTILINESTRING)
+        pos = put_u32_be(ptr, pos, geom.srid.unsafe_as(UInt32)) if include_srid
+        lines = geom.lines
+        pos = put_u32_be(ptr, pos, lines.size.to_u32)
+        lines.each { |l| pos = write_geometry_be(ptr, pos, l, false) }
+      when MultiPolygon
+        pos = put_u32_be(ptr, pos, include_srid ? (TYPE_MULTIPOLYGON | EWKB_SRID_FLAG) : TYPE_MULTIPOLYGON)
+        pos = put_u32_be(ptr, pos, geom.srid.unsafe_as(UInt32)) if include_srid
+        polys = geom.polygons
+        pos = put_u32_be(ptr, pos, polys.size.to_u32)
+        polys.each { |p| pos = write_geometry_be(ptr, pos, p, false) }
+      when GeometryCollection
+        pos = put_u32_be(ptr, pos, include_srid ? (TYPE_GEOMETRYCOLLECTION | EWKB_SRID_FLAG) : TYPE_GEOMETRYCOLLECTION)
+        pos = put_u32_be(ptr, pos, geom.srid.unsafe_as(UInt32)) if include_srid
+        geoms = geom.geometries
+        pos = put_u32_be(ptr, pos, geoms.size.to_u32)
+        geoms.each { |g| pos = write_geometry_be(ptr, pos, g, false) }
+      else
+        raise WKBError.new("Unsupported geometry type for WKB: #{geom.class}")
+      end
+      pos
     end
 
     private struct Reader
-      def initialize(@bytes : Bytes)
+      @ptr : Pointer(UInt8)
+      @pos : Int32
+      @len : Int32
+
+      def initialize(bytes : Bytes)
+        @ptr = bytes.to_unsafe
         @pos = 0
-        @len = @bytes.size
+        @len = bytes.size
       end
 
       def read_geometry(inherited_srid : Int32, depth : Int32) : Geometry
@@ -131,7 +366,7 @@ module Geo
         end
 
         ensure_bytes(5)
-        bo = @bytes.to_unsafe[@pos]
+        bo = @ptr[@pos]
         @pos += 1
         le = case bo
              when BYTE_ORDER_NDR then true
@@ -140,29 +375,31 @@ module Geo
                raise WKBError.new("Invalid WKB byte order: #{bo}")
              end
 
-        raw_type = read_u32(le)
+        raw_type = read_u32_unchecked(le)
         has_srid = (raw_type & EWKB_SRID_FLAG) != 0_u32
         has_z = (raw_type & EWKB_Z_FLAG) != 0_u32
         has_m = (raw_type & EWKB_M_FLAG) != 0_u32
 
         base_type = raw_type & TYPE_MASK
         # Support ISO WKB Z/M/ZM offsets (1000/2000/3000)
-        if base_type >= 3000_u32 && base_type < 4000_u32
-          has_z = true
-          has_m = true
-          base_type -= 3000_u32
-        elsif base_type >= 2000_u32 && base_type < 3000_u32
-          has_m = true
-          base_type -= 2000_u32
-        elsif base_type >= 1000_u32 && base_type < 2000_u32
-          has_z = true
-          base_type -= 1000_u32
+        if base_type >= 1000_u32
+          if base_type >= 3000_u32 && base_type < 4000_u32
+            has_z = true
+            has_m = true
+            base_type -= 3000_u32
+          elsif base_type >= 2000_u32 && base_type < 3000_u32
+            has_m = true
+            base_type -= 2000_u32
+          elsif base_type < 2000_u32
+            has_z = true
+            base_type -= 1000_u32
+          end
         end
 
         srid = inherited_srid
         if has_srid
           ensure_bytes(4)
-          srid = read_u32(le).unsafe_as(Int32)
+          srid = read_u32_unchecked(le).unsafe_as(Int32)
         end
 
         coord_stride = 2 + (has_z ? 1 : 0) + (has_m ? 1 : 0)
@@ -170,9 +407,8 @@ module Geo
 
         case base_type
         when TYPE_POINT
-          pt = read_point_coords(le, coord_stride)
-          pt.srid = srid
-          pt
+          ensure_bytes(coord_bytes)
+          read_point_unchecked(le, coord_stride, srid)
         when TYPE_LINESTRING
           count = read_count(le, min_elem_bytes: coord_bytes)
           if count == 0
@@ -180,42 +416,87 @@ module Geo
           elsif count == 1
             raise WKBError.new("WKB LineString cannot have 1 point")
           else
-            pts = Array(Point).new(count) { read_point_coords(le, coord_stride) }
-            LineString.new(pts, srid: srid)
+            pts, bb = read_points_with_bbox(count, le, coord_stride)
+            LineString.new_with_bbox(pts, bb, srid: srid)
           end
         when TYPE_POLYGON
           num_rings = read_count(le, min_elem_bytes: 4)
           if num_rings == 0
             Polygon.empty(srid: srid)
           else
-            rings = Array(Array(Point)).new(num_rings) do
-              rcount = read_count(le, min_elem_bytes: coord_bytes)
-              Array(Point).new(rcount) { read_point_coords(le, coord_stride) }
-            end
-            if rings[0].empty?
-              raise WKBError.new("Empty WKB Polygon cannot have holes") if rings.size > 1
+            ext_count = read_count(le, min_elem_bytes: coord_bytes)
+            if ext_count == 0
+              raise WKBError.new("Empty WKB Polygon cannot have holes") if num_rings > 1
               Polygon.empty(srid: srid)
             else
-              if rings[0].size < 3
-                raise WKBError.new("WKB Polygon exterior ring requires at least 3 points, got #{rings[0].size}")
+              if ext_count < 3
+                raise WKBError.new("WKB Polygon exterior ring requires at least 3 points, got #{ext_count}")
               end
-              holes = rings.size > 1 ? rings[1..] : [] of Array(Point)
-              holes.each do |hole|
-                if hole.size < 3
-                  raise WKBError.new("WKB Polygon hole ring requires at least 3 points, got #{hole.size}")
+              exterior, ext_bb = read_points_with_bbox(ext_count, le, coord_stride)
+              if num_rings == 1
+                Polygon.new_with_bbox(exterior, nil, ext_bb, srid: srid)
+              else
+                holes = Array(Array(Point)).new(num_rings - 1)
+                ri = 1
+                while ri < num_rings
+                  hcount = read_count(le, min_elem_bytes: coord_bytes)
+                  if hcount < 3
+                    raise WKBError.new("WKB Polygon hole ring requires at least 3 points, got #{hcount}")
+                  end
+                  holes << read_points_unchecked(hcount, le, coord_stride)
+                  ri += 1
                 end
+                Polygon.new_with_bbox(exterior, holes, ext_bb, srid: srid)
               end
-              Polygon.new(rings[0], holes, srid: srid)
             end
           end
         when TYPE_MULTIPOINT
           count = read_count(le, min_elem_bytes: 5)
-          pts = Array(Point).new(count) do
-            sub = read_geometry(inherited_srid: srid, depth: depth + 1)
-            raise WKBError.new("MultiPoint member must be Point, got #{sub.class}") unless sub.is_a?(Point)
-            sub
+          if count == 0
+            MultiPoint.empty(srid: srid)
+          else
+            # Fast path when all sub-points are standard 2D LE WKB points (21 bytes each)
+            if le && @pos + count * 21 <= @len && all_simple_le_points?(@ptr + @pos, count)
+              p = @ptr + @pos
+              @pos += count * 21
+              min_x = Float64::INFINITY
+              max_x = -Float64::INFINITY
+              min_y = Float64::INFINITY
+              max_y = -Float64::INFINITY
+              any_valid = false
+              pts = Array(Point).build(count) do |buf|
+                i = 0
+                while i < count
+                  x = load_f64_le(p + 5)
+                  y = load_f64_le(p + 13)
+                  p += 21
+                  if x.nan? && y.nan?
+                    buf[i] = Point.empty(srid: srid)
+                  else
+                    unless x.nan? || y.nan?
+                      min_x = x if x < min_x
+                      max_x = x if x > max_x
+                      min_y = y if y < min_y
+                      max_y = y if y > max_y
+                      any_valid = true
+                    end
+                    buf[i] = Point.new(x, y, srid: srid)
+                  end
+                  i += 1
+                end
+                count
+              end
+              bb = any_valid ? BBox.new(min_x, min_y, max_x, max_y) : BBox.empty
+              MultiPoint.new_with_bbox(pts, bb, srid: srid)
+            else
+              pts = Array(Point).new(count) do
+                sub = read_geometry(inherited_srid: srid, depth: depth + 1)
+                raise WKBError.new("MultiPoint member must be Point, got #{sub.class}") unless sub.is_a?(Point)
+                sub
+              end
+              MultiPoint.new(pts, srid: srid)
+            end
           end
-          MultiPoint.new(pts, srid: srid)
         when TYPE_MULTILINESTRING
           count = read_count(le, min_elem_bytes: 5)
           lines = Array(LineString).new(count) do
@@ -241,28 +522,83 @@ module Geo
         end
       end
 
+      @[AlwaysInline]
+      private def all_simple_le_points?(p : Pointer(UInt8), count : Int32) : Bool
+        i = 0
+        while i < count
+          return false unless p[0] == BYTE_ORDER_NDR && load_u32_le(p + 1) == TYPE_POINT
+          p += 21
+          i += 1
+        end
+        true
+      end
+
+      @[AlwaysInline]
       private def ensure_bytes(n : Int32) : Nil
         if n < 0 || @pos + n > @len
           raise WKBError.new("Truncated WKB payload at byte #{@pos} (need #{n}, remaining #{@len - @pos})")
         end
       end
 
-      private def read_u32(le : Bool) : UInt32
-        ensure_bytes(4)
-        slice = @bytes[@pos, 4]
+      @[AlwaysInline]
+      private def load_u32_le(p : Pointer(UInt8)) : UInt32
+        v = 0_u32
+        Intrinsics.memcpy(pointerof(v).as(Pointer(UInt8)), p, 4_u64, false)
+        {% if flag?(:big_endian) %}
+          Intrinsics.bswap32(v)
+        {% else %}
+          v
+        {% end %}
+      end
+
+      @[AlwaysInline]
+      private def load_u32_be(p : Pointer(UInt8)) : UInt32
+        v = 0_u32
+        Intrinsics.memcpy(pointerof(v).as(Pointer(UInt8)), p, 4_u64, false)
+        {% if flag?(:big_endian) %}
+          v
+        {% else %}
+          Intrinsics.bswap32(v)
+        {% end %}
+      end
+
+      @[AlwaysInline]
+      private def load_f64_le(p : Pointer(UInt8)) : Float64
+        {% if flag?(:big_endian) %}
+          u = 0_u64
+          Intrinsics.memcpy(pointerof(u).as(Pointer(UInt8)), p, 8_u64, false)
+          Intrinsics.bswap64(u).unsafe_as(Float64)
+        {% else %}
+          v = 0.0
+          Intrinsics.memcpy(pointerof(v).as(Pointer(UInt8)), p, 8_u64, false)
+          v
+        {% end %}
+      end
+
+      @[AlwaysInline]
+      private def load_f64_be(p : Pointer(UInt8)) : Float64
+        {% if flag?(:big_endian) %}
+          v = 0.0
+          Intrinsics.memcpy(pointerof(v).as(Pointer(UInt8)), p, 8_u64, false)
+          v
+        {% else %}
+          u = 0_u64
+          Intrinsics.memcpy(pointerof(u).as(Pointer(UInt8)), p, 8_u64, false)
+          Intrinsics.bswap64(u).unsafe_as(Float64)
+        {% end %}
+      end
+
+      @[AlwaysInline]
+      private def read_u32_unchecked(le : Bool) : UInt32
+        p = @ptr + @pos
         @pos += 4
-        le ? IO::ByteFormat::LittleEndian.decode(UInt32, slice) : IO::ByteFormat::BigEndian.decode(UInt32, slice)
+        le ? load_u32_le(p) : load_u32_be(p)
       end
 
-      private def read_f64(le : Bool) : Float64
-        ensure_bytes(8)
-        slice = @bytes[@pos, 8]
-        @pos += 8
-        le ? IO::ByteFormat::LittleEndian.decode(Float64, slice) : IO::ByteFormat::BigEndian.decode(Float64, slice)
-      end
-
+      @[AlwaysInline]
       private def read_count(le : Bool, min_elem_bytes : Int32) : Int32
-        raw = read_u32(le)
+        ensure_bytes(4)
+        raw = read_u32_unchecked(le)
         rem = (@len - @pos).to_u64
         if raw.to_u64 * min_elem_bytes.to_u64 > rem
           raise WKBError.new("WKB element count #{raw} exceeds remaining bytes (#{rem})")
@@ -270,16 +606,101 @@ module Geo
         raw.to_i32
       end
 
-      private def read_point_coords(le : Bool, coord_stride : Int32) : Point
-        ensure_bytes(coord_stride * 8)
-        x = read_f64(le)
-        y = read_f64(le)
-        # Skip optional Z / M dimensions
-        @pos += (coord_stride - 2) * 8 if coord_stride > 2
+      @[AlwaysInline]
+      private def read_point_unchecked(le : Bool, coord_stride : Int32, srid : Int32 = 0) : Point
+        p = @ptr + @pos
+        @pos += coord_stride * 8
+        x = le ? load_f64_le(p) : load_f64_be(p)
+        y = le ? load_f64_le(p + 8) : load_f64_be(p + 8)
         if x.nan? && y.nan?
-          Point.empty
+          Point.empty(srid: srid)
         else
-          Point.new(x, y)
+          Point.new(x, y, srid: srid)
+        end
+      end
+
+      private def read_points_with_bbox(count : Int32, le : Bool, coord_stride : Int32) : {Array(Point), BBox}
+        stride_bytes = coord_stride * 8
+        p = @ptr + @pos
+        @pos += count * stride_bytes
+
+        min_x = Float64::INFINITY
+        max_x = -Float64::INFINITY
+        min_y = Float64::INFINITY
+        max_y = -Float64::INFINITY
+        has_nan = false
+
+        pts = Array(Point).build(count) do |buf|
+          if le
+            i = 0
+            while i < count
+              x = load_f64_le(p)
+              y = load_f64_le(p + 8)
+              p += stride_bytes
+              if x.nan? || y.nan?
+                has_nan = true
+                buf[i] = (x.nan? && y.nan?) ? Point.empty : Point.new(x, y)
+              else
+                min_x = x if x < min_x
+                max_x = x if x > max_x
+                min_y = y if y < min_y
+                max_y = y if y > max_y
+                buf[i] = Point.new(x, y)
+              end
+              i += 1
+            end
+          else
+            i = 0
+            while i < count
+              x = load_f64_be(p)
+              y = load_f64_be(p + 8)
+              p += stride_bytes
+              if x.nan? || y.nan?
+                has_nan = true
+                buf[i] = (x.nan? && y.nan?) ? Point.empty : Point.new(x, y)
+              else
+                min_x = x if x < min_x
+                max_x = x if x > max_x
+                min_y = y if y < min_y
+                max_y = y if y > max_y
+                buf[i] = Point.new(x, y)
+              end
+              i += 1
+            end
+          end
+          count
+        end
+
+        bb = has_nan ? BBox.empty : BBox.new(min_x, min_y, max_x, max_y)
+        {pts, bb}
+      end
+
+      private def read_points_unchecked(count : Int32, le : Bool, coord_stride : Int32) : Array(Point)
+        stride_bytes = coord_stride * 8
+        p = @ptr + @pos
+        @pos += count * stride_bytes
+
+        Array(Point).build(count) do |buf|
+          if le
+            i = 0
+            while i < count
+              x = load_f64_le(p)
+              y = load_f64_le(p + 8)
+              p += stride_bytes
+              buf[i] = (x.nan? && y.nan?) ? Point.empty : Point.new(x, y)
+              i += 1
+            end
+          else
+            i = 0
+            while i < count
+              x = load_f64_be(p)
+              y = load_f64_be(p + 8)
+              p += stride_bytes
+              buf[i] = (x.nan? && y.nan?) ? Point.empty : Point.new(x, y)
+              i += 1
+            end
+          end
+          count
         end
       end
     end
