@@ -28,7 +28,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   geo:
     github: algo-cr/geo
-    branch: main
+    version: ~> 1.0.0
 ```
 
 Then run `shards install`. Pure Crystal with no native C library dependencies (depends on `algo-cr/rtree` and `algo-cr/geohash`).

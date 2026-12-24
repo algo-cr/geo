@@ -11,10 +11,10 @@ description: |
 dependencies:
   rtree:
     github: algo-cr/rtree
-    branch: main
+    version: ~> 1.0.0
   geohash:
     github: algo-cr/geohash
-    branch: main
+    version: ~> 1.0.0
 
 homepage: https://github.com/algo-cr/geo
 repository: https://github.com/algo-cr/geo
