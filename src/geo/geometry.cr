@@ -12,46 +12,97 @@ module Geo
   private HALF_DEG_TO_RAD     = Math::PI / 360.0
   private MAX_WKT_DEPTH       = 64
 
-  # Axis-aligned 2D bounding box (`x` = longitude / easting, `y` = latitude / northing).
+  # Axis-aligned 2D bounding box re-exported from `algo-cr/rtree`
+  # (`min_x`/`max_x` = longitude / easting, `min_y`/`max_y` = latitude / northing).
   alias BBox = ::RTree::BBox
 
-  # Base class for 2D planar/geographic OGC Simple Feature geometries.
+  # Abstract base class for 2D planar and geographic OGC Simple Feature geometries.
+  #
+  # Concrete subclasses are `Point`, `LineString`, `Polygon`, `MultiPoint`,
+  # `MultiLineString`, `MultiPolygon`, and `GeometryCollection`. All subclasses
+  # support `EMPTY` states, optional `srid` metadata, and serialization to/from
+  # WKT, EWKT, WKB, EWKB, and GeoJSON.
+  #
+  # ```
+  # geom = Geo::Geometry.from_wkt("SRID=4326;POINT(-74.006 40.7128)")
+  # geom.srid       # => 4326
+  # geom.to_wkt     # => "POINT(-74.006 40.7128)"
+  # geom.to_ewkt    # => "SRID=4326;POINT(-74.006 40.7128)"
+  # geom.to_geojson # => "{\"type\":\"Point\",\"coordinates\":[-74.006,40.7128]}"
+  # geom.valid?     # => true
+  #
+  # roundtrip = Geo::Geometry.from_wkb(geom.to_ewkb)
+  # roundtrip == geom && roundtrip.srid == 4326 # => true
+  # ```
   abstract class Geometry
+    # Spatial Reference System Identifier (e.g., `4326` for WGS 84; `0` when unspecified).
     property srid : Int32 = 0
 
+    # Returns the minimum axis-aligned 2D bounding box enclosing this geometry,
+    # or `BBox.empty` if the geometry is empty or contains `NaN` coordinates.
     abstract def bbox : BBox
+
+    # Returns `true` if this geometry represents an `EMPTY` geometry with no coordinates.
     abstract def empty? : Bool
+
+    # Returns the OGC topological dimension of this geometry: `0` for points,
+    # `1` for linear geometries, `2` for areal geometries, or `-1` for an empty
+    # `GeometryCollection`.
     abstract def dimension : Int32
+
+    # Serializes this geometry to OGC Well-Known Text (WKT), excluding SRID.
     abstract def to_wkt : String
+
+    # Serializes this geometry to a GeoJSON geometry object string.
+    #
+    # Raises `Geo::GeoJSONError` if any coordinate is non-finite (`NaN` or `Infinity`).
     abstract def to_geojson : String
+
+    # Returns `true` if `other` has the same geometry type and equal coordinates.
+    #
+    # Structural equality ignores `#srid`. For OGC topological point-set equality
+    # (ignoring vertex ordering and collection structure), use `Geo.equals?`.
     abstract def ==(other : Geometry) : Bool
 
+    # Returns `true` if this geometry satisfies OGC Simple Features topological
+    # validity rules. Shorthand for `Geo.is_valid?(self)`.
     def valid? : Bool
       Geo.is_valid?(self)
     end
 
+    # Sets `#srid` on this geometry in place and returns `self` for method chaining.
     def with_srid(srid : Int32) : self
       @srid = srid
       self
     end
 
+    # Serializes this geometry to PostGIS Extended WKT (`"SRID=<srid>;<wkt>"`)
+    # when `#srid != 0`, or plain `#to_wkt` otherwise.
     def to_ewkt : String
       @srid != 0 ? "SRID=#{@srid};#{to_wkt}" : to_wkt
     end
 
+    # Writes the WKT representation (`#to_wkt`) of this geometry to `io`.
     def to_s(io : IO) : Nil
       io << to_wkt
     end
 
-    # Parses a WKT or EWKT string (`POINT`, `LINESTRING`, `POLYGON`,
-    # `MULTIPOINT`, `MULTILINESTRING`, `MULTIPOLYGON`, `GEOMETRYCOLLECTION`,
-    # including `EMPTY` and optional `SRID=...;` prefix).
+    # Parses an OGC WKT or PostGIS EWKT string (`POINT`, `LINESTRING`, `POLYGON`,
+    # `MULTIPOINT`, `MULTILINESTRING`, `MULTIPOLYGON`, `GEOMETRYCOLLECTION`),
+    # including case-insensitive keywords, `EMPTY` variants, scientific notation,
+    # and an optional `SRID=<id>;` prefix.
+    #
+    # Raises `Geo::WKTError` on malformed syntax, invalid SRIDs, unsupported
+    # geometry types, insufficient vertices, or excessive nesting depth.
     def self.from_wkt(wkt : String) : Geometry
       WktParser.new(wkt).parse
     end
 
-    # Parses a GeoJSON geometry object (`Point`, `LineString`, `Polygon`,
+    # Parses a GeoJSON geometry object string (`Point`, `LineString`, `Polygon`,
     # `MultiPoint`, `MultiLineString`, `MultiPolygon`, `GeometryCollection`).
+    #
+    # Raises `Geo::GeoJSONError` on invalid JSON, missing required fields,
+    # unsupported geometry types, or invalid coordinate arrays.
     def self.from_geojson(json_str : String) : Geometry
       any = JSON.parse(json_str)
       parse_geojson_any(any)
@@ -59,6 +110,7 @@ module Geo
       raise GeoJSONError.new("Invalid GeoJSON: #{ex.message}")
     end
 
+    # :nodoc:
     protected def self.parse_geojson_any(any : JSON::Any) : Geometry
       obj = any.as_h? || raise GeoJSONError.new("GeoJSON geometry must be a JSON object")
       type_val = obj["type"]?.try(&.as_s?) || raise GeoJSONError.new("GeoJSON missing string 'type'")
@@ -141,6 +193,7 @@ module Geo
       arr.map { |elem| parse_geojson_point(elem) }
     end
 
+    # :nodoc:
     protected def self.write_coord(io : IO, value : Float64) : Nil
       v = value == 0.0 ? 0.0 : value
       if v.finite? && v == v.trunc && v.abs < 1e15
@@ -150,12 +203,14 @@ module Geo
       end
     end
 
+    # :nodoc:
     protected def self.write_json_coord(json : JSON::Builder, value : Float64) : Nil
       raise GeoJSONError.new("GeoJSON coordinates must be finite, got #{value}") unless value.finite?
       v = value == 0.0 ? 0.0 : value
       json.number(v)
     end
 
+    # :nodoc:
     protected def self.write_wkt_ring(io : IO, ring : Array(Point)) : Nil
       io << '('
       ring.each_with_index do |pt, i|
@@ -173,6 +228,7 @@ module Geo
       io << ')'
     end
 
+    # :nodoc:
     protected def self.write_geojson_ring(json : JSON::Builder, ring : Array(Point)) : Nil
       json.array do
         ring.each do |pt|
@@ -190,6 +246,7 @@ module Geo
       end
     end
 
+    # :nodoc:
     protected def self.write_geojson_object(json : JSON::Builder, geom : Geometry) : Nil
       case geom
       when Point
@@ -292,31 +349,52 @@ module Geo
     end
   end
 
-  # 2D Point (`x` = lon, `y` = lat).
+  # 2D Point geometry (`x` = longitude / easting, `y` = latitude / northing).
+  #
+  # ```
+  # sf = Geo::Point.new(-122.4194, 37.7749, srid: 4326)
+  # nyc = Geo::Point.new(-74.0060, 40.7128, srid: 4326)
+  #
+  # sf.to_ewkt                   # => "SRID=4326;POINT(-122.4194 37.7749)"
+  # Geo.distance_sphere(sf, nyc) # => ~4_129_092.0 (meters)
+  # ```
   class Point < Geometry
+    # X coordinate (longitude or easting); `Float64::NAN` for `Point.empty`.
     getter x : Float64
+
+    # Y coordinate (latitude or northing); `Float64::NAN` for `Point.empty`.
     getter y : Float64
+
     @empty : Bool
 
+    # Creates a 2D `Point` at `(x, y)` with optional `srid`.
+    #
+    # Prefer `Point.empty` when constructing an `EMPTY` point.
     def initialize(@x : Float64, @y : Float64, @srid : Int32 = 0, @empty : Bool = false)
     end
 
+    # Returns a `POINT EMPTY` geometry with optional `srid`.
     def self.empty(srid : Int32 = 0) : Point
       new(Float64::NAN, Float64::NAN, srid: srid, empty: true)
     end
 
+    # Returns `true` if this point is `POINT EMPTY`.
     def empty? : Bool
       @empty
     end
 
+    # Returns `0` (topological dimension of a point).
     def dimension : Int32
       0
     end
 
+    # Returns a degenerate point `BBox` at `(x, y)`, or `BBox.empty` when empty
+    # or when either coordinate is `NaN`.
     def bbox : BBox
       (@empty || @x.nan? || @y.nan?) ? BBox.empty : BBox.new(@x, @y, @x, @y)
     end
 
+    # Serializes this point to WKT (e.g., `"POINT(1 2)"` or `"POINT EMPTY"`).
     def to_wkt : String
       return "POINT EMPTY" if @empty
       String.build do |io|
@@ -328,10 +406,12 @@ module Geo
       end
     end
 
+    # Serializes this point to a GeoJSON `Point` object string.
     def to_geojson : String
       JSON.build { |json| Geometry.write_geojson_object(json, self) }
     end
 
+    # Returns `true` if `other` is a `Point` with identical coordinates (or both are empty).
     def ==(other : Geometry) : Bool
       return false unless other.is_a?(Point)
       return true if @empty && other.empty?
@@ -340,35 +420,58 @@ module Geo
     end
   end
 
-  # 2D Polyline consisting of zero (EMPTY) or two or more vertices.
+  # 2D Polyline consisting of zero (`EMPTY`) or two or more ordered vertices.
+  #
+  # ```
+  # line = Geo::LineString.new([
+  #   Geo::Point.new(0.0, 0.0),
+  #   Geo::Point.new(3.0, 4.0),
+  # ])
+  # Geo.length(line) # => 5.0
+  # line.closed?     # => false
+  # ```
   class LineString < Geometry
+    # Ordered vertices of this line string (empty when `LINESTRING EMPTY`).
     getter points : Array(Point)
+
+    # Precomputed axis-aligned bounding box enclosing all vertices (`BBox.empty` when empty).
     getter bbox : BBox
 
+    # Creates a `LineString` from `points` with optional `srid`.
+    #
+    # Raises `ArgumentError` if `points.size == 1` (OGC line strings must have
+    # either 0 points for `EMPTY` or at least 2 points).
     def initialize(@points : Array(Point), @srid : Int32 = 0)
       raise ArgumentError.new("LineString requires 0 or at least 2 points") if @points.size == 1
       @bbox = @points.empty? ? BBox.empty : compute_bbox(@points)
     end
 
+    # :nodoc:
     protected def initialize(@points : Array(Point), @bbox : BBox, @srid : Int32 = 0)
     end
 
+    # :nodoc:
     protected def self.new_with_bbox(points : Array(Point), bbox : BBox, srid : Int32 = 0) : LineString
       new(points, bbox, srid: srid)
     end
 
+    # Returns a `LINESTRING EMPTY` geometry with optional `srid`.
     def self.empty(srid : Int32 = 0) : LineString
       new([] of Point, srid: srid)
     end
 
+    # Returns `true` if this line string has no vertices.
     def empty? : Bool
       @points.empty?
     end
 
+    # Returns `1` (topological dimension of a line string).
     def dimension : Int32
       1
     end
 
+    # Returns `true` if this line string has at least 3 vertices and its first
+    # and last vertices coincide within floating-point tolerance.
     def closed? : Bool
       @points.size >= 3 && (@points.first.x - @points.last.x).abs <= EPS && (@points.first.y - @points.last.y).abs <= EPS
     end
@@ -391,6 +494,7 @@ module Geo
       BBox.new(min_x, min_y, max_x, max_y)
     end
 
+    # Serializes this line string to WKT (e.g., `"LINESTRING(0 0, 3 4)"` or `"LINESTRING EMPTY"`).
     def to_wkt : String
       return "LINESTRING EMPTY" if @points.empty?
       String.build do |io|
@@ -405,10 +509,12 @@ module Geo
       end
     end
 
+    # Serializes this line string to a GeoJSON `LineString` object string.
     def to_geojson : String
       JSON.build { |json| Geometry.write_geojson_object(json, self) }
     end
 
+    # Returns `true` if `other` is a `LineString` with equal ordered `#points`.
     def ==(other : Geometry) : Bool
       other.is_a?(LineString) && @points == other.points
     end
@@ -634,19 +740,55 @@ module Geo
   end
 
   # 2D Polygon with an exterior linear ring and zero or more interior hole rings.
+  #
   # Lazy point-in-ring edge tables are published via lock-free `Atomic` CAS so
-  # concurrent read queries (`contains?`, `covers?`) are thread-safe under
-  # `-Dexecution_context`.
+  # concurrent read queries (`Geo.contains?`, `Geo.covers?`) are thread-safe
+  # under `-Dexecution_context`. Rings do not need to duplicate the closing
+  # vertex on construction; serialization codecs (`#to_wkt`, `#to_geojson`,
+  # `#to_wkb`) automatically close open rings.
+  #
+  # ```
+  # outer = [
+  #   Geo::Point.new(0.0, 0.0),
+  #   Geo::Point.new(10.0, 0.0),
+  #   Geo::Point.new(10.0, 10.0),
+  #   Geo::Point.new(0.0, 10.0),
+  #   Geo::Point.new(0.0, 0.0),
+  # ]
+  # hole = [
+  #   Geo::Point.new(2.0, 2.0),
+  #   Geo::Point.new(4.0, 2.0),
+  #   Geo::Point.new(4.0, 4.0),
+  #   Geo::Point.new(2.0, 4.0),
+  #   Geo::Point.new(2.0, 2.0),
+  # ]
+  # poly = Geo::Polygon.new(outer, [hole])
+  #
+  # Geo.area(poly)                                # => 96.0
+  # Geo.contains?(poly, Geo::Point.new(1.0, 1.0)) # => true
+  # Geo.contains?(poly, Geo::Point.new(3.0, 3.0)) # => false (inside hole)
+  # ```
   class Polygon < Geometry
     private EMPTY_HOLES       = [] of Array(Point)
     private EMPTY_HOLE_BBOXES = [] of BBox
     private EMPTY_HOLE_TABLES = [] of RingEdgeTable
 
+    # Vertices of the exterior linear ring (empty when `POLYGON EMPTY`).
     getter exterior : Array(Point)
+
+    # Precomputed axis-aligned bounding box of `#exterior` (`BBox.empty` when empty).
     getter bbox : BBox
+
+    # :nodoc:
     protected getter holes_storage : Array(Array(Point))?
+
     @spatial_cache : Atomic(PolygonSpatialCache?)
 
+    # Creates a `Polygon` from an `exterior` ring and optional interior `holes`
+    # rings, with optional `srid`.
+    #
+    # Raises `ArgumentError` if `exterior` is empty while `holes` is non-empty,
+    # or if any non-empty ring contains fewer than 3 vertices.
     def initialize(@exterior : Array(Point), holes : Array(Array(Point))? = nil, @srid : Int32 = 0)
       @spatial_cache = Atomic(PolygonSpatialCache?).new(nil)
 
@@ -671,22 +813,27 @@ module Geo
       @bbox = compute_bbox(@exterior)
     end
 
+    # :nodoc:
     protected def initialize(@exterior : Array(Point), @holes_storage : Array(Array(Point))?, @bbox : BBox, @srid : Int32 = 0)
       @spatial_cache = Atomic(PolygonSpatialCache?).new(nil)
     end
 
+    # :nodoc:
     protected def self.new_with_bbox(exterior : Array(Point), holes : Array(Array(Point))?, bbox : BBox, srid : Int32 = 0) : Polygon
       new(exterior, holes, bbox, srid: srid)
     end
 
+    # Returns a `POLYGON EMPTY` geometry with optional `srid`.
     def self.empty(srid : Int32 = 0) : Polygon
       new([] of Point, srid: srid)
     end
 
+    # Returns the array of interior hole rings (empty array if the polygon has no holes).
     def holes : Array(Array(Point))
       @holes_storage || EMPTY_HOLES
     end
 
+    # :nodoc:
     @[AlwaysInline]
     protected def has_holes? : Bool
       if hs = @holes_storage
@@ -696,6 +843,7 @@ module Geo
       end
     end
 
+    # :nodoc:
     @[AlwaysInline]
     protected def spatial_cache : PolygonSpatialCache
       if cached = @spatial_cache.get(:acquire)
@@ -724,10 +872,12 @@ module Geo
       swapped ? built : prev.not_nil!
     end
 
+    # Returns `true` if this polygon has an empty exterior ring.
     def empty? : Bool
       @exterior.empty?
     end
 
+    # Returns `2` (topological dimension of a polygon).
     def dimension : Int32
       2
     end
@@ -756,6 +906,7 @@ module Geo
       BBox.new(min_x, min_y, max_x, max_y)
     end
 
+    # Serializes this polygon to WKT, automatically closing any unclosed rings.
     def to_wkt : String
       return "POLYGON EMPTY" if @exterior.empty?
       String.build do |io|
@@ -771,10 +922,12 @@ module Geo
       end
     end
 
+    # Serializes this polygon to a GeoJSON `Polygon` object string.
     def to_geojson : String
       JSON.build { |json| Geometry.write_geojson_object(json, self) }
     end
 
+    # Returns `true` if `other` is a `Polygon` with equal `#exterior` and `#holes`.
     def ==(other : Geometry) : Bool
       return false unless other.is_a?(Polygon)
       return false unless @exterior == other.exterior
@@ -788,11 +941,20 @@ module Geo
     end
   end
 
-  # Collection of 0 or more 2D Points.
+  # Collection of zero or more 2D `Point` geometries.
+  #
+  # ```
+  # mp = Geo::MultiPoint.new([Geo::Point.new(1.0, 2.0), Geo::Point.new(3.0, 4.0)])
+  # mp.to_wkt # => "MULTIPOINT((1 2), (3 4))"
+  # ```
   class MultiPoint < Geometry
+    # Member points of this collection.
     getter points : Array(Point)
+
+    # Precomputed axis-aligned bounding box enclosing all non-empty member points.
     getter bbox : BBox
 
+    # Creates a `MultiPoint` from `points` with optional `srid`.
     def initialize(@points : Array(Point), @srid : Int32 = 0)
       bb = BBox.empty
       @points.each do |pt|
@@ -801,25 +963,31 @@ module Geo
       @bbox = bb
     end
 
+    # :nodoc:
     protected def initialize(@points : Array(Point), @bbox : BBox, @srid : Int32 = 0)
     end
 
+    # :nodoc:
     protected def self.new_with_bbox(points : Array(Point), bbox : BBox, srid : Int32 = 0) : MultiPoint
       new(points, bbox, srid: srid)
     end
 
+    # Returns a `MULTIPOINT EMPTY` geometry with optional `srid`.
     def self.empty(srid : Int32 = 0) : MultiPoint
       new([] of Point, srid: srid)
     end
 
+    # Returns `true` if this collection has no non-empty member points.
     def empty? : Bool
       @points.all?(&.empty?)
     end
 
+    # Returns `0` (topological dimension of a multi-point).
     def dimension : Int32
       0
     end
 
+    # Serializes this multi-point to WKT (e.g., `"MULTIPOINT((1 2), (3 4))"` or `"MULTIPOINT EMPTY"`).
     def to_wkt : String
       return "MULTIPOINT EMPTY" if empty?
       String.build do |io|
@@ -839,20 +1007,26 @@ module Geo
       end
     end
 
+    # Serializes this multi-point to a GeoJSON `MultiPoint` object string.
     def to_geojson : String
       JSON.build { |json| Geometry.write_geojson_object(json, self) }
     end
 
+    # Returns `true` if `other` is a `MultiPoint` with equal `#points`.
     def ==(other : Geometry) : Bool
       other.is_a?(MultiPoint) && @points == other.points
     end
   end
 
-  # Collection of 0 or more 2D LineStrings.
+  # Collection of zero or more 2D `LineString` geometries.
   class MultiLineString < Geometry
+    # Member line strings of this collection.
     getter lines : Array(LineString)
+
+    # Precomputed axis-aligned bounding box enclosing all non-empty member lines.
     getter bbox : BBox
 
+    # Creates a `MultiLineString` from `lines` with optional `srid`.
     def initialize(@lines : Array(LineString), @srid : Int32 = 0)
       bb = BBox.empty
       @lines.each do |l|
@@ -861,18 +1035,22 @@ module Geo
       @bbox = bb
     end
 
+    # Returns a `MULTILINESTRING EMPTY` geometry with optional `srid`.
     def self.empty(srid : Int32 = 0) : MultiLineString
       new([] of LineString, srid: srid)
     end
 
+    # Returns `true` if this collection has no non-empty member line strings.
     def empty? : Bool
       @lines.all?(&.empty?)
     end
 
+    # Returns `1` (topological dimension of a multi-linestring).
     def dimension : Int32
       1
     end
 
+    # Serializes this multi-linestring to WKT (e.g., `"MULTILINESTRING((0 0, 1 1))"` or `"MULTILINESTRING EMPTY"`).
     def to_wkt : String
       return "MULTILINESTRING EMPTY" if empty?
       String.build do |io|
@@ -895,20 +1073,26 @@ module Geo
       end
     end
 
+    # Serializes this multi-linestring to a GeoJSON `MultiLineString` object string.
     def to_geojson : String
       JSON.build { |json| Geometry.write_geojson_object(json, self) }
     end
 
+    # Returns `true` if `other` is a `MultiLineString` with equal `#lines`.
     def ==(other : Geometry) : Bool
       other.is_a?(MultiLineString) && @lines == other.lines
     end
   end
 
-  # Collection of 0 or more 2D Polygons.
+  # Collection of zero or more 2D `Polygon` geometries.
   class MultiPolygon < Geometry
+    # Member polygons of this collection.
     getter polygons : Array(Polygon)
+
+    # Precomputed axis-aligned bounding box enclosing all non-empty member polygons.
     getter bbox : BBox
 
+    # Creates a `MultiPolygon` from `polygons` with optional `srid`.
     def initialize(@polygons : Array(Polygon), @srid : Int32 = 0)
       bb = BBox.empty
       @polygons.each do |p|
@@ -917,18 +1101,22 @@ module Geo
       @bbox = bb
     end
 
+    # Returns a `MULTIPOLYGON EMPTY` geometry with optional `srid`.
     def self.empty(srid : Int32 = 0) : MultiPolygon
       new([] of Polygon, srid: srid)
     end
 
+    # Returns `true` if this collection has no non-empty member polygons.
     def empty? : Bool
       @polygons.all?(&.empty?)
     end
 
+    # Returns `2` (topological dimension of a multi-polygon).
     def dimension : Int32
       2
     end
 
+    # Serializes this multi-polygon to WKT (or `"MULTIPOLYGON EMPTY"` when empty).
     def to_wkt : String
       return "MULTIPOLYGON EMPTY" if empty?
       String.build do |io|
@@ -950,20 +1138,26 @@ module Geo
       end
     end
 
+    # Serializes this multi-polygon to a GeoJSON `MultiPolygon` object string.
     def to_geojson : String
       JSON.build { |json| Geometry.write_geojson_object(json, self) }
     end
 
+    # Returns `true` if `other` is a `MultiPolygon` with equal `#polygons`.
     def ==(other : Geometry) : Bool
       other.is_a?(MultiPolygon) && @polygons == other.polygons
     end
   end
 
-  # Heterogeneous collection of 0 or more Geometries.
+  # Heterogeneous collection of zero or more `Geometry` values of any subtype.
   class GeometryCollection < Geometry
+    # Member geometries of this collection.
     getter geometries : Array(Geometry)
+
+    # Precomputed axis-aligned bounding box enclosing all non-empty members.
     getter bbox : BBox
 
+    # Creates a `GeometryCollection` from `geometries` with optional `srid`.
     def initialize(@geometries : Array(Geometry), @srid : Int32 = 0)
       bb = BBox.empty
       @geometries.each do |g|
@@ -972,14 +1166,18 @@ module Geo
       @bbox = bb
     end
 
+    # Returns a `GEOMETRYCOLLECTION EMPTY` geometry with optional `srid`.
     def self.empty(srid : Int32 = 0) : GeometryCollection
       new([] of Geometry, srid: srid)
     end
 
+    # Returns `true` if this collection has no non-empty member geometries.
     def empty? : Bool
       @geometries.all?(&.empty?)
     end
 
+    # Returns the maximum topological dimension among non-empty members, or `-1`
+    # when the collection is empty.
     def dimension : Int32
       max_dim = -1
       @geometries.each do |g|
@@ -990,6 +1188,7 @@ module Geo
       max_dim
     end
 
+    # Serializes this collection to WKT (or `"GEOMETRYCOLLECTION EMPTY"` when `#geometries` is empty).
     def to_wkt : String
       return "GEOMETRYCOLLECTION EMPTY" if @geometries.empty?
       String.build do |io|
@@ -1002,18 +1201,18 @@ module Geo
       end
     end
 
+    # Serializes this collection to a GeoJSON `GeometryCollection` object string.
     def to_geojson : String
       JSON.build { |json| Geometry.write_geojson_object(json, self) }
     end
 
+    # Returns `true` if `other` is a `GeometryCollection` with equal `#geometries`.
     def ==(other : Geometry) : Bool
       other.is_a?(GeometryCollection) && @geometries == other.geometries
     end
   end
 
-  # ------------------------------------------------------------------
-  # Recursive-Descent WKT / EWKT Parser (zero-allocation byte scanner)
-  # ------------------------------------------------------------------
+  # Recursive-descent WKT / EWKT parser (zero-allocation byte scanner).
   private struct WktParser
     # Exact IEEE-754 powers of 10 from 10^0 to 10^22 (Clinger fast path).
     private POW10_EXACT = StaticArray[
@@ -1500,12 +1699,9 @@ module Geo
     end
   end
 
-  # ------------------------------------------------------------------
-  # Spatial Predicates & Measures
-  # ------------------------------------------------------------------
-
   # Computes planar Euclidean distance between two geometries.
-  # Returns `Float64::NAN` if either geometry is empty.
+  #
+  # Returns `0.0` if `a` and `b` intersect, or `Float64::NAN` if either geometry is empty.
   def self.distance(a : Geometry, b : Geometry) : Float64
     return Float64::NAN if a.empty? || b.empty?
     case {a, b}
@@ -1544,7 +1740,10 @@ module Geo
   end
 
   # Computes great-circle distance in meters using the Haversine formula
-  # (`Point#x` = longitude in degrees, `Point#y` = latitude in degrees, `R = 6_371_008.8`).
+  # (`Point#x` = longitude in degrees, `Point#y` = latitude in degrees,
+  # `EARTH_RADIUS_METERS = 6_371_008.8`).
+  #
+  # Returns `Float64::NAN` if either point is empty.
   @[AlwaysInline]
   def self.distance_sphere(p1 : Point, p2 : Point) : Float64
     return Float64::NAN if p1.empty? || p2.empty?
@@ -1996,7 +2195,12 @@ module Geo
     end
   end
 
-  # Computes the minimum axis-aligned bounding box geometry (OGC `ST_Envelope`).
+  # Computes the minimum axis-aligned bounding box geometry (OGC `ST_Envelope`),
+  # preserving `geom.srid`.
+  #
+  # Returns `Polygon.empty` for empty geometries, a `Point` when degenerate in
+  # both axes, a `LineString` when degenerate in one axis, or a 5-vertex closed
+  # rectangular `Polygon` otherwise.
   def self.envelope(geom : Geometry) : Geometry
     return Polygon.empty(geom.srid) if geom.empty?
     bb = geom.bbox
@@ -2016,7 +2220,12 @@ module Geo
     end
   end
 
-  # Computes the 2D convex hull of `geom` using Andrew's monotone chain algorithm.
+  # Computes the 2D convex hull of `geom` using Andrew's monotone chain algorithm,
+  # preserving `geom.srid`.
+  #
+  # Returns `Point.empty` for empty or non-finite geometries, a `Point` for a
+  # single unique vertex, a `LineString` for collinear vertices, or a closed
+  # counter-clockwise `Polygon` otherwise.
   def self.convex_hull(geom : Geometry) : Geometry
     return Point.empty(geom.srid) if geom.empty?
     pts = [] of Point
@@ -2069,7 +2278,10 @@ module Geo
     Polygon.new(hull, srid: geom.srid)
   end
 
-  # Simplifies `geom` using the Ramer-Douglas-Peucker algorithm with `tolerance`.
+  # Simplifies `geom` using the Ramer-Douglas-Peucker algorithm with perpendicular
+  # distance `tolerance`, preserving `geom.srid`.
+  #
+  # Returns `geom` unchanged if it is empty or `tolerance` is non-positive or non-finite.
   def self.simplify(geom : Geometry, tolerance : Float64) : Geometry
     return geom if geom.empty? || tolerance <= 0.0 || !tolerance.finite?
     case geom
@@ -2136,10 +2348,6 @@ module Geo
       false
     end
   end
-
-  # ------------------------------------------------------------------
-  # Internal Geometric Primitives
-  # ------------------------------------------------------------------
 
   @[AlwaysInline]
   private def self.points_equal?(a : Point, b : Point) : Bool
@@ -2318,8 +2526,7 @@ module Geo
     !points_equal?(pt, line.points.first) && !points_equal?(pt, line.points.last)
   end
 
-  # Exact fallback for rings containing degenerate zero-length edges (`len_sq <= EPS_SQ`).
-  # Returns `{strictly_inside_by_ray_cast, on_boundary}` for a pre-closed flat `[x0, y0, x1, y1, ...]` ring.
+  # :nodoc:
   protected def self.ring_coords_point_status_exact(coords : Array(Float64), px : Float64, py : Float64) : {Bool, Bool}
     len = coords.size
     return {false, false} if len < 4
@@ -2946,9 +3153,6 @@ module Geo
     best
   end
 
-  # ------------------------------------------------------------------
-  # Ramer-Douglas-Peucker Simplification
-  # ------------------------------------------------------------------
   private def self.rdp_simplify(pts : Array(Point), tolerance : Float64) : Array(Point)
     return pts.dup if pts.size <= 2
     keep = Array(Bool).new(pts.size, false)
@@ -3003,9 +3207,6 @@ module Geo
     combined.size >= 4 ? combined : closed
   end
 
-  # ------------------------------------------------------------------
-  # Polygon Ring Validation
-  # ------------------------------------------------------------------
   private def self.polygon_valid?(poly : Polygon) : Bool
     return true if poly.empty?
     return false unless ring_valid?(poly.exterior)

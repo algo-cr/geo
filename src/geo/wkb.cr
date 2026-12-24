@@ -4,26 +4,72 @@ require "./geometry"
 module Geo
   # OGC Well-Known Binary (WKB) and PostGIS Extended Well-Known Binary (EWKB)
   # encoder and decoder supporting NDR (little-endian) and XDR (big-endian),
-  # SRID tags (`0x2000_0000`), all 7 OGC Simple Feature types, and `EMPTY`.
+  # SRID tags (`0x2000_0000`), ISO/EWKB Z/M/ZM inputs (projected to 2D XY on
+  # decode), all 7 OGC Simple Feature geometry types, and `EMPTY` geometries.
+  #
+  # ```
+  # pt = Geo::Point.new(-74.006, 40.7128, srid: 4326)
+  #
+  # # Standard OGC WKB (little-endian NDR)
+  # wkb = Geo::WKB.encode(pt)
+  # Geo::WKB.decode(wkb) # => Geo::Point(-74.006, 40.7128)
+  #
+  # # PostGIS EWKB preserving SRID (big-endian XDR)
+  # ewkb = Geo::WKB.encode(pt, ewkb: true, little_endian: false)
+  # decoded = Geo::WKB.decode(ewkb)
+  # decoded.srid # => 4326
+  # ```
   module WKB
-    BYTE_ORDER_XDR = 0_u8 # Big-endian
-    BYTE_ORDER_NDR = 1_u8 # Little-endian
+    # Big-endian (XDR) WKB byte-order marker (`0_u8`).
+    BYTE_ORDER_XDR = 0_u8
 
-    TYPE_POINT              = 1_u32
-    TYPE_LINESTRING         = 2_u32
-    TYPE_POLYGON            = 3_u32
-    TYPE_MULTIPOINT         = 4_u32
-    TYPE_MULTILINESTRING    = 5_u32
-    TYPE_MULTIPOLYGON       = 6_u32
+    # Little-endian (NDR) WKB byte-order marker (`1_u8`).
+    BYTE_ORDER_NDR = 1_u8
+
+    # OGC WKB geometry type code for `Geo::Point`.
+    TYPE_POINT = 1_u32
+
+    # OGC WKB geometry type code for `Geo::LineString`.
+    TYPE_LINESTRING = 2_u32
+
+    # OGC WKB geometry type code for `Geo::Polygon`.
+    TYPE_POLYGON = 3_u32
+
+    # OGC WKB geometry type code for `Geo::MultiPoint`.
+    TYPE_MULTIPOINT = 4_u32
+
+    # OGC WKB geometry type code for `Geo::MultiLineString`.
+    TYPE_MULTILINESTRING = 5_u32
+
+    # OGC WKB geometry type code for `Geo::MultiPolygon`.
+    TYPE_MULTIPOLYGON = 6_u32
+
+    # OGC WKB geometry type code for `Geo::GeometryCollection`.
     TYPE_GEOMETRYCOLLECTION = 7_u32
 
+    # PostGIS EWKB type-word flag indicating a 4-byte SRID follows the type code.
     EWKB_SRID_FLAG = 0x2000_0000_u32
-    EWKB_Z_FLAG    = 0x8000_0000_u32
-    EWKB_M_FLAG    = 0x4000_0000_u32
-    TYPE_MASK      = 0x0000_FFFF_u32
 
+    # PostGIS EWKB type-word flag indicating Z coordinates are present.
+    EWKB_Z_FLAG = 0x8000_0000_u32
+
+    # PostGIS EWKB type-word flag indicating M (measure) coordinates are present.
+    EWKB_M_FLAG = 0x4000_0000_u32
+
+    # Bitmask extracting the base WKB geometry type (including ISO 1000/2000/3000 Z/M/ZM offsets).
+    TYPE_MASK = 0x0000_FFFF_u32
+
+    # Maximum permitted nesting depth when decoding collection geometries (`64`).
     MAX_NESTING_DEPTH = 64
 
+    # Encodes `geom` into WKB or PostGIS EWKB bytes.
+    #
+    # When `ewkb` is `true` and `geom.srid != 0`, sets `EWKB_SRID_FLAG` and writes
+    # the 4-byte SRID in the header. Set `little_endian` to `true` for NDR (default)
+    # or `false` for XDR (big-endian). Polygon rings are automatically closed if the
+    # first and last vertices differ, and empty points are encoded as `(NaN, NaN)`.
+    #
+    # Raises `Geo::WKBError` if `geom` is an unsupported `Geometry` subclass.
     def self.encode(geom : Geometry, ewkb : Bool = false, little_endian : Bool = true) : Bytes
       include_srid = ewkb && geom.srid != 0
       total = encoded_size(geom, include_srid)
@@ -37,6 +83,16 @@ module Geo
       buf
     end
 
+    # Decodes an OGC WKB or PostGIS EWKB binary payload into a `Geo::Geometry`.
+    #
+    # Supports both NDR (little-endian) and XDR (big-endian) byte orders, EWKB
+    # SRID headers (propagated to child geometries), and ISO (`1000`/`2000`/`3000`)
+    # or EWKB (`EWKB_Z_FLAG`/`EWKB_M_FLAG`) 3D/4D coordinates projected to 2D XY.
+    #
+    # Raises `Geo::WKBError` if `bytes` is truncated, has an invalid byte order or
+    # type code, declares an element count exceeding remaining bytes, contains
+    # invalid ring/line vertex counts, has mismatched multi-geometry member types,
+    # or exceeds `MAX_NESTING_DEPTH`.
     def self.decode(bytes : Bytes) : Geometry
       reader = Reader.new(bytes)
       reader.read_geometry(inherited_srid: 0, depth: 0)
@@ -707,17 +763,22 @@ module Geo
   end
 
   abstract class Geometry
-    # Decodes a WKB or EWKB binary payload into a `Geometry` (preserving SRID if present).
+    # Decodes an OGC WKB or PostGIS EWKB binary payload into a `Geometry`,
+    # preserving any embedded SRID. Shorthand for `Geo::WKB.decode`.
+    #
+    # Raises `Geo::WKBError` if `bytes` is malformed or truncated.
     def self.from_wkb(bytes : Bytes) : Geometry
       WKB.decode(bytes)
     end
 
-    # Encodes this geometry as standard OGC Little-Endian WKB bytes.
+    # Encodes this geometry as standard OGC WKB bytes (`little_endian: true` for
+    # NDR, `false` for XDR). Shorthand for `Geo::WKB.encode(self, ewkb: false)`.
     def to_wkb(little_endian : Bool = true) : Bytes
       WKB.encode(self, ewkb: false, little_endian: little_endian)
     end
 
-    # Encodes this geometry as PostGIS EWKB bytes (including SRID when `srid != 0`).
+    # Encodes this geometry as PostGIS EWKB bytes, embedding `#srid` when
+    # `srid != 0`. Shorthand for `Geo::WKB.encode(self, ewkb: true)`.
     def to_ewkb(little_endian : Bool = true) : Bytes
       WKB.encode(self, ewkb: true, little_endian: little_endian)
     end
