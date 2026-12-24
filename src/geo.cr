@@ -46,5 +46,5 @@ require "./geo/rtree"
 # ```
 module Geo
   # Semantic version of the `geo` shard.
-  VERSION = "0.1.0"
+  VERSION = "1.0.0"
 end

@@ -1,6 +1,5 @@
 name: geo
-version: 0.1.0
-
+version: 1.0.0
 authors:
   - Stephen Belanger
 
@@ -16,6 +15,10 @@ dependencies:
   geohash:
     github: algo-cr/geohash
     branch: main
+
+homepage: https://github.com/algo-cr/geo
+repository: https://github.com/algo-cr/geo
+documentation: https://algo-cr.github.io/geo
 
 crystal: '>= 1.22.0'
 license: MIT
